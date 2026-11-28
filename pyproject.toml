@@ -23,10 +23,10 @@ classifiers = [
 ]
 dependencies = [
     "ffmpeg-python>=0.2.0,<0.3",
-    "lxml>=6.1.3,<7",
+    "pyhik>=0.5.0,<0.6",
     "requests>=2.34.2,<3",
     "tqdm>=4.70.1,<5",
-    "xmler>=0.2.0,<0.3",
+    "xmltodict>=0.13,<2",
 ]
 
 [project.optional-dependencies]

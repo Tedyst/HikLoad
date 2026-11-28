@@ -12,8 +12,10 @@ import ffmpeg
 import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-import hikload.hikvisionapi as hikvisionapi
-from hikload.hikvisionapi.classes import HikvisionException
+from pyhik.isapi import HTTPMethod, ISAPIError
+
+from hikload import rtsp
+from hikload.recorder import HikvisionServer
 
 from hikload.video import concat_channel_videos, cut_video
 
@@ -126,7 +128,7 @@ def create_folder_and_chdir(dir):
     os.chdir(os.path.normpath(path))
 
 
-def photo_download_from_channel(server: hikvisionapi.HikvisionServer, args, url, filename, cid):
+def photo_download_from_channel(server: HikvisionServer, args, url, filename, cid):
     start_time = time.perf_counter()
     name = "%s.jpeg" % filename
     if args.skipexisting and os.path.exists(name) and os.path.getsize(name) > 0:
@@ -135,8 +137,9 @@ def photo_download_from_channel(server: hikvisionapi.HikvisionServer, args, url,
     logging.debug("Started downloading %s" % name)
     logging.debug(
         "Files to download: (url: %r, name: %r)" % (url, name))
-    r = server.ContentMgmt.search.downloadURI(url)
-    open(name, 'wb').write(r.content)
+    content = server.download_media(url)
+    with open(name, 'wb') as output:
+        output.write(content)
     if os.environ.get('RUNNING_IN_DOCKER') == 'TRUE':
         os.chmod(name, 0o777)
     end_time = time.perf_counter()
@@ -144,7 +147,7 @@ def photo_download_from_channel(server: hikvisionapi.HikvisionServer, args, url,
     logging.info(f"Finished downloading {name} in {run_time:.2f} seconds")
 
 
-def video_download_from_channel(server: hikvisionapi.HikvisionServer, args, url, filename, cid):
+def video_download_from_channel(server: HikvisionServer, args, url, filename, cid):
     start_time = time.perf_counter()
     if args.folders:
         name = "%s.%s" % (filename, args.videoformat)
@@ -155,19 +158,16 @@ def video_download_from_channel(server: hikvisionapi.HikvisionServer, args, url,
         "Files to download: (url: %r, name: %r)" % (url, name))
     if args.frames:
         try:
-            url = url.replace(server.host, server.address(
-                protocol=False, credentials=True))
-            hikvisionapi.downloadRTSPOnlyFrames(
-                url, name, debug=args.debug, force=args.force, modulo=args.frames, skipSeconds=args.skipseconds, seconds=args.seconds)
+            rtsp.downloadRTSPOnlyFrames(
+                server.playback_url(url), name, debug=args.debug, force=args.force, modulo=args.frames, skipSeconds=args.skipseconds, seconds=args.seconds)
         except ffmpeg.Error as e:
             logging.error(
                 "Could not download %s. Try to remove --frames." % name)
             logging.error(e)
     if args.ffmpeg:
         try:
-            url = url.replace(server.host, server.address(
-                protocol=False, credentials=True))
-            hikvisionapi.downloadRTSP(
+            url = server.playback_url(url)
+            rtsp.downloadRTSP(
                 url, name, debug=args.debug, force=args.force, skipSeconds=args.skipseconds, seconds=args.seconds)
         except ffmpeg.Error as e:
             logging.error(
@@ -183,10 +183,10 @@ def video_download_from_channel(server: hikvisionapi.HikvisionServer, args, url,
             logging.debug(f"Skipping {temporaryname} as it already exists")
             return
         try:
-            r = server.ContentMgmt.search.downloadURI(url)
-        except hikvisionapi.HikvisionError as e:
+            content = server.download_media(url)
+        except ISAPIError as e:
             try:
-                supports = server.ContentMgmt.search.get_download_capabilities()
+                supports = server.request(HTTPMethod.GET, "/ISAPI/ContentMgmt/download/capabilities")
                 logging.debug(f'Device capabilities: {supports}')
                 if supports['DownloadAbility']['isSupportDownloadbyFileName'] == 'false':
                     logging.error(
@@ -202,21 +202,22 @@ def video_download_from_channel(server: hikvisionapi.HikvisionServer, args, url,
                         "Try to add --ffmpeg to force recording the videos.")
                     logging.error(e)
                     return
-            except (hikvisionapi.HikvisionError, TypeError) as e:
+            except (ISAPIError, KeyError, TypeError) as capability_error:
                 logging.error(
                     "Could not get download capabilities. The device dosen't seem to support getting capabilities.")
                 logging.error(
                     "Try to add --ffmpeg to force recording the videos.")
-                logging.error(e)
+                logging.error(capability_error)
                 return
             logging.error(
                 "Could not download %s. Try to add --ffmpeg." % name)
             logging.error(e)
             return
-        open(temporaryname, 'wb').write(r.content)
+        with open(temporaryname, 'wb') as output:
+            output.write(content)
         try:
             logging.info(args)
-            hikvisionapi.processSavedVideo(
+            rtsp.processSavedVideo(
                 temporaryname, debug=args.debug, skipSeconds=args.skipseconds, seconds=args.seconds,
                 fileFormat=args.videoformat, forceTranscode=args.forcetranscoding)
         except ffmpeg.Error as e:
@@ -230,7 +231,13 @@ def video_download_from_channel(server: hikvisionapi.HikvisionServer, args, url,
     logging.info(f"Finished downloading {name} in {run_time:.2f} seconds")
 
 
-def search_for_recordings(server: hikvisionapi.HikvisionServer, args) -> dict:
+def _isapi_time(value):
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.isoformat() + "Z"
+
+
+def search_for_recordings(server: HikvisionServer, args) -> dict:
     start_time = time.perf_counter()
     channelids = []
     channels = []
@@ -243,8 +250,8 @@ def search_for_recordings(server: hikvisionapi.HikvisionServer, args) -> dict:
             })
     else:
         try:
-            channelList = server.Streaming.getChannels()
-            for channel in channelList['StreamingChannelList']['StreamingChannel']:
+            for stream in server.get_streaming_channels():
+                channel = {'id': stream.id, 'channelName': stream.name}
                 if (int(channel['id']) % 10 == 1):
                     if args.photos:
                         # Force looking at the hidden 103 channel for the photos
@@ -252,7 +259,7 @@ def search_for_recordings(server: hikvisionapi.HikvisionServer, args) -> dict:
                     channelids.append(channel['id'])
                     channels.append(channel)
                 logging.info("Found channels %s" % channelids)
-        except HikvisionException as e:
+        except ISAPIError as e:
             logging.error(
                 "Could not get channel list. If you still want to continue, add the argument --cameras with the channel ids you want to download.")
             raise e
@@ -282,40 +289,17 @@ def search_for_recordings(server: hikvisionapi.HikvisionServer, args) -> dict:
 
         try:
             if args.allrecordings:
-                recordings = server.ContentMgmt.search.getAllRecordingsForID(
-                    cid)
-                logging.info("There are %s recordings in total for channel %s" %
-                             (recordings['CMSearchResult']['numOfMatches'], cid))
+                recordinglist = server.search_recordings(cid)
             else:
-               
-                if args.concat:
-                    # List recordings around given time to estimate true duration
-                    # Would break if one recording is longer than a day. Could be solved
-                    # by listing all recordings but that takes a lot of time.
-                    earlier_start = starttime - timedelta(days=1)
-                    later_end = endtime + timedelta(days=1)
-                    recordings = server.ContentMgmt.search.getPastRecordingsForID(
-                        cid, earlier_start.isoformat() + "Z", later_end.isoformat() + "Z")
-                else:
-                    recordings = server.ContentMgmt.search.getPastRecordingsForID(
-                        cid, starttime.isoformat() + "Z", endtime.isoformat() + "Z")
-
-                logging.info("Found %s recordings for channel %s" %
-                             (recordings['CMSearchResult']['numOfMatches'], cid))
-        except hikvisionapi.classes.HikvisionException as e:
-            logging.error("Could not get recordings for channel %s" % cid)
-            logging.error(e)
+                # Include adjacent segments when estimating the concatenated duration.
+                padding = timedelta(days=1) if args.concat else timedelta()
+                recordinglist = server.search_recordings(
+                    cid, _isapi_time(starttime - padding), _isapi_time(endtime + padding))
+            logging.info("Found %s recordings for channel %s", len(recordinglist), cid)
+        except ISAPIError as e:
+            logging.error("Could not get recordings for channel %s: %s", cid, e)
             continue
-        
-        # This loops from every recording
-        if recordings['CMSearchResult']['numOfMatches'] != "0":
-            recordinglist = recordings['CMSearchResult']['matchList']['searchMatchItem']
-        else:
-            recordinglist = []
-        # In case there is only one recording, we need to make it a list
-        if type(recordinglist) is not list:
-            recordinglist = [recordinglist]
-        
+
         # Prepare data structure for the channel
         downloadDict["channels"][cid] = {
             "num_videos": 0,
@@ -413,7 +397,7 @@ def search_for_recordings_mock(args) -> dict:
     }
 
 
-def download_recording(server: hikvisionapi.HikvisionServer, args, recordingobj: Recording, original_path):
+def download_recording(server: HikvisionServer, args, recordingobj: Recording, original_path):
     filename = None
     try:
         logger = logging.getLogger('hikload')
@@ -480,7 +464,7 @@ def download_recording(server: hikvisionapi.HikvisionServer, args, recordingobj:
     return filename
 
 
-def download_recordings(server: hikvisionapi.HikvisionServer, args, downloadDict: dict):
+def download_recordings(server: HikvisionServer, args, downloadDict: dict):
     logger = logging.getLogger('hikload')
     if args.downloads:
         create_folder_and_chdir(args.downloads)
@@ -529,16 +513,16 @@ def process_recordings_with_ffmpeg(args, downloadDict: dict):
 
 def run(args):
     if args.server == "" or args.server == None:
-        raise HikvisionException(
+        raise ISAPIError(
             "No server specified! You need to specify a server with --server")
     if args.username == "" or args.username == None:
-        raise HikvisionException(
+        raise ISAPIError(
             "No username specified! You need to specify a username with --username")
     if args.password == "" or args.password == None:
-        raise HikvisionException(
+        raise ISAPIError(
             "No password specified! You need to specify a password with --password")
 
-    server = hikvisionapi.HikvisionServer(
+    server = HikvisionServer(
         args.server, args.username, args.password, httptimeout=args.httptimeout)
 
     FORMAT = "[%(name)s - %(funcName)20s() ] %(message)s"
@@ -549,7 +533,7 @@ def run(args):
     else:
         logger.setLevel(logging.INFO)
 
-    with logging_redirect_tqdm():
+    with server, logging_redirect_tqdm():
         server.test_connection()
         if args.mock:
             downloadDict = search_for_recordings_mock(args)

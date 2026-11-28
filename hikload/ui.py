@@ -8,7 +8,7 @@ from io import StringIO
 
 from PyQt5 import QtGui, QtWidgets, uic
 
-from hikload.hikvisionapi.classes import HikvisionServer
+from hikload.recorder import HikvisionServer
 from hikload.uifiles.MainWindow import Ui_MainWindow
 from hikload.uifiles.Startup import Ui_Startup
 from hikload.video import concat_channel_videos, cut_video
@@ -33,6 +33,10 @@ class downloadThread(threading.Thread):
             raise ValueError("args is not set correctly")
 
     def run(self):
+        with self.server:
+            self.download()
+
+    def download(self):
         logger = logging.getLogger('hikload')
         logger.info("Download thread started")
         logger.debug(f"{self.args=}")
@@ -214,16 +218,13 @@ class Startup(QtWidgets.QDialog):
     def test_connection(self):
         if not self.args.mock:
             try:
-                server = HikvisionServer(self.ui.server_ip.text(
-                ), self.ui.username.text(), self.ui.password.text(), httptimeout=self.args.httptimeout)
-                server.test_connection()
-                channelList = server.Streaming.getChannels()
+                with HikvisionServer(self.ui.server_ip.text(), self.ui.username.text(),
+                                     self.ui.password.text(), httptimeout=self.args.httptimeout) as server:
+                    server.test_connection()
+                    channels = server.get_streaming_channels()
                 self.ui.cameras.clear()
-                i = 0
-                for channel in channelList['StreamingChannelList']['StreamingChannel']:
-                    item = QtWidgets.QTreeWidgetItem([channel['id']])
-                    self.ui.cameras.insertTopLevelItems(i, [item])
-                    i += 1
+                for channel in channels:
+                    self.ui.cameras.addTopLevelItem(QtWidgets.QTreeWidgetItem([channel.id]))
                 self.ui.cameras.selectAll()
             except Exception as exc:
                 ErrorDialog(
