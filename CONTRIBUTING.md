@@ -16,6 +16,21 @@ Please note we have a code of conduct, please follow it in all your interactions
 4. You may merge the Pull Request in once you have the sign-off of two other developers, or if you 
    do not have permission to do that, you may request the second reviewer to merge it for you.
 
+## Publishing a release
+
+In GitHub, open **Releases → Draft a new release**. Choose the target commit and
+a fresh version tag such as `v1.2.3` (the `v` is optional). For an alpha, beta,
+or release candidate, use a tag such as `v1.2.3-rc.1` and select **Set as a
+pre-release**. Write the title and release notes and save the draft until ready.
+
+**Publish release** starts the build from the tagged commit. Actions attaches
+the Linux and Windows x64 executables to that release, publishes the wheel and
+source distribution to PyPI using the trusted publisher configured for
+`Tedyst/HikLoad` and `release.yml`, and
+pushes a versioned image for AMD64 and ARM64 to GitHub Container Registry. The
+stable release marked latest on GitHub also gets the Docker `latest` tag.
+For a transient publishing failure, use **Re-run failed jobs** on the release run.
+
 ## Code of Conduct
 
 ### Our Pledge

@@ -1,138 +1,141 @@
-name: "Release new version"
+name: Publish release
 
 on:
-  push:
-    branches:
-      - master
-  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
 
 jobs:
-  releasetag:
+  package:
+    name: Build release distributions
     runs-on: ubuntu-latest
-    if: "contains(github.event.head_commit.message, '[RELEASE]') || contains(github.event_name, 'workflow')"
     outputs:
-      version: ${{ steps.semantic.outputs.new_release_version }}
-      tag: ${{ steps.semantic.outputs.new_release_git_tag }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Generate Semantic Release Version
-        uses: cycjimmy/semantic-release-action@v8
-        id: semantic
-        with:
-          extra_plugins: |
-            @semantic-release/commit-analyzer
-            @semantic-release/git
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create GitHub release
-        if: steps.semantic.outputs.new_release_published == 'true'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.semantic.outputs.new_release_git_tag }}
-          prerelease: false
-
-  pyinstaller:
-    runs-on: ${{ matrix.config.os }}
-    needs: [releasetag]
-    if: needs.releasetag.outputs.version != ''
-    name: Package the application using PyInstaller
-    strategy:
-      matrix:
-        config:
-          - { os: ubuntu-latest, arch: x64, name: linux, extension: "" }
-          - { os: windows-latest, arch: x64, name: windows, extension: ".exe" }
-
-    steps:
-      - uses: actions/checkout@v7
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.13.9"
           python-version: "3.14"
-      - name: Package the app using PyInstaller
+      - name: Set package version from the release tag
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
-          uv sync --locked --extra ui
-          uv run --no-sync pyinstaller hikload.spec
-
+          version=${TAG#v}
+          number='(0|[1-9][0-9]*)'
+          suffix="(-?(a|alpha|b|beta|rc)[.]?${number})"
+          if ! [[ "$version" =~ ^${number}\.${number}\.${number}${suffix}?$ && ${#version} -le 128 ]]; then
+            echo "::error::Use a release tag such as v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          if [[ "$PRERELEASE" == true && ! "$version" =~ [a-z] ]]; then
+            echo "::error::A prerelease needs an alpha, beta, or rc version for PyPI."
+            exit 1
+          fi
+          uv version --no-sync "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: uv build --locked
       - uses: actions/upload-artifact@v7
         with:
-          name: hikload-${{ matrix.config.name }}-${{ matrix.config.arch }}
-          path: dist/hikload${{ matrix.config.extension }}
+          name: python-distributions
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-metadata
+          path: |
+            pyproject.toml
+            uv.lock
+          if-no-files-found: error
 
-      - name: Upload Release Asset
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cp "dist/hikload${{ matrix.config.extension }}" "dist/hikload-${{ matrix.config.name }}-${{ matrix.config.arch }}${{ matrix.config.extension }}"
-          gh release upload "${{ needs.releasetag.outputs.tag }}" "dist/hikload-${{ matrix.config.name }}-${{ matrix.config.arch }}${{ matrix.config.extension }}" --clobber
+  binaries:
+    needs: package
+    uses: ./.github/workflows/push.yml
 
-  pypipublish:
+  assets:
+    name: Attach executables to the published release
+    needs: binaries
     runs-on: ubuntu-latest
-    needs: [releasetag]
-    if: needs.releasetag.outputs.version != ''
-    name: Package the application and publish it to PyPi
-
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: hikload-*
+          path: binaries
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mv binaries/hikload-linux-x64/hikload hikload-linux-x64
+          mv binaries/hikload-windows-x64/hikload.exe hikload-windows-x64.exe
+          gh release upload "$TAG" hikload-linux-x64 hikload-windows-x64.exe --repo "$GITHUB_REPOSITORY" --clobber
+
+  pypi:
+    name: Publish to PyPI
+    needs: [package, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-distributions
+          path: dist
+      - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.13.9"
-          python-version: "3.14"
+          enable-cache: false
+      - run: uv publish --trusted-publishing always
 
-      - name: Update version in pyproject.toml
-        env:
-          NEW_VERSION: ${{ needs.releasetag.outputs.version }}
-        run: |
-          uv run --no-project python -c "import os, pathlib, re; p = pathlib.Path('pyproject.toml'); p.write_text(re.sub(r'^version = \"[^\"]+\"', f'version = \"{os.environ[\"NEW_VERSION\"]}\"', p.read_text(), count=1, flags=re.MULTILINE))"
-          uv lock
-
-      - uses: EndBug/add-and-commit@v11
-        with:
-          add: pyproject.toml uv.lock
-          default_author: github_actions
-          message: "ci: increment version in pyproject.toml"
-
-      - name: Build package
-        run: uv build
-      - name: Publish package
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          user: __token__
-          password: ${{ secrets.PYPI_API_TOKEN }}
-
-  dockerpublish:
+  docker:
+    name: Publish container image
+    needs: [package, binaries]
     runs-on: ubuntu-latest
-    needs: [releasetag]
-    if: needs.releasetag.outputs.version != ''
-    name: Package the application and publish it to Github Packages
-
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
-          fetch-depth: 0
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4
+          name: release-metadata
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
-          username: tedyst
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push
-        uses: docker/build-push-action@v7
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Select versioned image tag
+        id: image
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+        run: echo "tag=ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v7
+        id: build
         with:
           context: .
           push: true
-          tags: |
-            ghcr.io/tedyst/hikload:${{ needs.releasetag.outputs.version }}
-            ghcr.io/tedyst/hikload:latest
+          tags: ${{ steps.image.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha
           platforms: linux/amd64,linux/arm64
+      - name: Tag the latest stable image
+        if: ${{ !github.event.release.prerelease }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          latest=$(gh api graphql -F owner="$GITHUB_REPOSITORY_OWNER" -F name="${GITHUB_REPOSITORY#*/}" \
+            -f query='query($owner:String!, $name:String!) { repository(owner:$owner, name:$name) { latestRelease { tagName } } }' \
+            --jq '.data.repository.latestRelease.tagName // ""')
+          if [[ "$TAG" == "$latest" && ! "${TAG#v}" =~ [a-z] ]]; then
+            image="ghcr.io/${GITHUB_REPOSITORY,,}"
+            docker buildx imagetools create --tag "$image:latest" "$image@$DIGEST"
+          fi

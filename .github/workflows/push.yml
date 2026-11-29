@@ -5,11 +5,14 @@ on:
     branches:
       - "master"
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ${{ matrix.config.os }}
-    if: "!contains(github.event.head_commit.message, '[RELEASE]')" # We are already compiling the app if releasing
     strategy:
       matrix:
         config:
@@ -23,6 +26,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - name: Use the release package version
+        if: github.event_name == 'release'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-metadata
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.3.3
         with:
@@ -38,3 +46,4 @@ jobs:
         with:
           name: hikload-${{ matrix.config.name }}-${{ matrix.config.arch }}
           path: dist/${{ matrix.config.filename }}
+          if-no-files-found: error
