@@ -87,11 +87,7 @@ jobs:
         with:
           name: python-distributions
           path: dist
-      - uses: astral-sh/setup-uv@v10.3.3
-        with:
-          version: "0.13.9"
-          enable-cache: false
-      - run: uv publish --trusted-publishing always
+      - uses: pypa/gh-action-pypi-publish@release/v1
 
   docker:
     name: Publish container image
